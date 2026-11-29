@@ -273,6 +273,7 @@ async def reload_resolver(holder: ResolverHolder,
         load_balancing=config.get("load_balancing", "failover"),
         bootstrap=config.get("bootstrap"),
         tcp_fallback_enabled=config.get("tcp_fallback_enabled", True),
+        tcp_fastopen_enabled=config.get("tcp_fastopen_enabled", True),
         health_config=config.get("health"),
         pqc_mode=config.get("pqc_mode", "auto"),
     )
@@ -699,6 +700,7 @@ async def run_server(listen_ip: str, listen_port: int,
                      bootstrap: Optional[Dict[str, Any]] = None,
                      dns_enable_http3: bool = False,
                      tcp_fallback_enabled: bool = True,
+                     tcp_fastopen_enabled: bool = True,
                      health_config: Optional[Dict[str, Any]] = None,
                      pqc_mode: str = 'auto') -> None:
 
@@ -751,6 +753,7 @@ async def run_server(listen_ip: str, listen_port: int,
         load_balancing=load_balancing,
         bootstrap=bootstrap,
         tcp_fallback_enabled=tcp_fallback_enabled,
+        tcp_fastopen_enabled=tcp_fastopen_enabled,
         health_config=health_config,
     )
 
@@ -971,6 +974,7 @@ def run_server_sync(listen_ip: str, listen_port: int,
                     bootstrap: Optional[Dict[str, Any]] = None,
                     dns_enable_http3: bool = False,
                     tcp_fallback_enabled: bool = True,
+                    tcp_fastopen_enabled: bool = True,
                     health_config: Optional[Dict[str, Any]] = None) -> None:
     asyncio.run(run_server(
         listen_ip, listen_port,
@@ -1033,5 +1037,6 @@ def run_server_sync(listen_ip: str, listen_port: int,
         bootstrap=bootstrap,
         dns_enable_http3=dns_enable_http3,
         tcp_fallback_enabled=tcp_fallback_enabled,
+        tcp_fastopen_enabled=tcp_fastopen_enabled,
         health_config=health_config,
     ))
