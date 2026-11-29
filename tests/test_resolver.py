@@ -2847,6 +2847,7 @@ async def test_tcp_fastopen_connect_partial_send_writes_remainder(monkeypatch):
     fastopen_connect = 30  # TCP_FASTOPEN_CONNECT value
     data = b'\x00\x05\x01\x02\x03\x04\x05'  # 7 bytes
     monkeypatch.setattr(socket, 'TCP_FASTOPEN_CONNECT', fastopen_connect, raising=False)
+    monkeypatch.setattr(socket, 'MSG_FASTOPEN', None, raising=False)
     
     resolver = DNSResolver(tcp_fastopen_enabled=True)
     
