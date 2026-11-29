@@ -3510,7 +3510,7 @@ class DNSResolver:
                 try:
                     # sendto with MSG_FASTOPEN performs implicit connect and sends data in SYN
                     # Per send(2): returns bytes sent (>=0) or raises BlockingIOError/EINPROGRESS
-                    sent = sock.sendto(data, (host, port), msg_fastopen)
+                    sent = sock.sendto(data, msg_fastopen, (host, port))
                     # If we get here, sendto succeeded and returned bytes sent
                     reader, writer = await asyncio.open_connection(sock=sock)
                     if sent < len(data):

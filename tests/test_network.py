@@ -254,7 +254,7 @@ async def test_http3_dispatches_get_when_headers_end_stream():
 async def test_http3_rejects_dns_bodies_over_wire_limit():
     protocol = Http3ServerProtocol(quic=MagicMock())
     protocol._http.handle_event = MagicMock(return_value=[
-        DataReceived(stream_id=0, data=b"x" * 65536, stream_ended=True, push_id=None)
+        DataReceived(stream_id=0, data=b"x" * 65536, stream_ended=True)
     ])
     protocol._send_response_now = MagicMock()
 

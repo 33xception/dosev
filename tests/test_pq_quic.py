@@ -9,57 +9,53 @@ from unittest.mock import MagicMock
 class TestAioquicPqSupport:
     """Tests for aioquic PQ support detection."""
 
-    def test_aioquic_currently_has_no_mlkem_support(self):
+    def test_aioquic_has_mlkem_support(self):
         """
-        Verify that the current version of aioquic does NOT support ML-KEM groups.
-        
-        This test documents the current state. When aioquic gains ML-KEM support,
-        this test should FAIL, triggering a review of the DoQ/DoH3 documentation
-        which currently states these transports are 'classical only'.
+        Verify that the installed aioquic supports ML-KEM groups.
+        aioquic added X25519MLKEM768 in 1.9.0 (see the aioquic changelog:
+        https://aioquic.readthedocs.io/en/latest/changelog.html). This test
+        documents that state; if aioquic is ever downgraded below 1.9.0 it
+        fails, flagging that DoQ/DoH3 are classical-only again.
         """
         from dosev.cryptoinfo import check_aioquic_pq_support
         
         has_pq, reason = check_aioquic_pq_support()
         
-        # As of our probe, aioquic 1.3.0 has only classical groups
-        assert not has_pq, f"aioquic unexpectedly has PQ support: {reason}"
-        assert 'classical' in reason.lower() or 'only has' in reason.lower(), \
-            f"Unexpected reason for no PQ support: {reason}"
+        assert has_pq, f"aioquic should have PQ support: {reason}"
+        assert 'X25519MLKEM768' in reason, \
+            f"Expected X25519MLKEM768 in reason: {reason}"
 
-    def test_aioquic_classical_groups_listed(self):
+    def test_aioquic_mlkem_groups_listed(self):
         """
-        Verify that aioquic's classical groups are correctly identified.
+        Verify that the detected ML-KEM groups are reported in the reason.
         """
         from dosev.cryptoinfo import check_aioquic_pq_support
         
         has_pq, reason = check_aioquic_pq_support()
         
-        # These are the classical groups we expect
-        expected_groups = ['X25519', 'X448', 'SECP256R1', 'SECP384R1', 'SECP521R1', 'GREASE']
-        
-        # At least some of these should be in the reason
-        found_any = any(group in reason for group in expected_groups)
-        assert found_any, f"Expected classical groups not found in reason: {reason}"
+        assert has_pq, f"aioquic should have PQ support: {reason}"
+        assert reason.startswith('aioquic has ML-KEM groups:'), reason
+        assert 'X25519MLKEM768' in reason, reason
 
 
 class TestTransportPqStatus:
     """Tests for transport PQ status reporting."""
 
-    def test_doh3_and_doq_are_classical_only(self):
+    def test_doh3_and_doq_are_hybrid_expected(self):
         """
-        Verify that DoH/3 and DoQ are reported as 'classical only'.
+        Verify that DoH/3 and DoQ are reported as 'hybrid expected'.
         
-        This reflects the current state where aioquic does not support
-        ML-KEM groups.
+        This reflects the current state where aioquic (>= 1.9.0) supports
+        the X25519MLKEM768 hybrid group.
         """
         from dosev.cryptoinfo import get_transport_pq_status
         
         status = get_transport_pq_status()
         
-        assert status['DoH/3'] == 'classical only', \
-            f"DoH/3 should be classical only, got: {status['DoH/3']}"
-        assert status['DoQ'] == 'classical only', \
-            f"DoQ should be classical only, got: {status['DoQ']}"
+        assert status['DoH/3'] == 'hybrid expected', \
+            f"DoH/3 should be hybrid expected, got: {status['DoH/3']}"
+        assert status['DoQ'] == 'hybrid expected', \
+            f"DoQ should be hybrid expected, got: {status['DoQ']}"
 
     def test_doh3_and_doq_match(self):
         """
@@ -91,7 +87,7 @@ class TestCryptoInfoOutput:
         has_pq, reason = info['aioquic_pq_support']
         assert isinstance(has_pq, bool)
         assert isinstance(reason, str)
-        assert not has_pq  # Current state
+        assert has_pq  # aioquic >= 1.9.0 offers X25519MLKEM768
 
     def test_crypto_info_includes_transport_status(self):
         """
