@@ -1,5 +1,6 @@
 import sys
 import os
+import pytest
 from unittest.mock import patch
 
 from dosev.cli import main
@@ -97,3 +98,95 @@ def test_main_crypto_info_no_config_file_needed(monkeypatch, capsys):
         assert e.code == 0
     captured = capsys.readouterr()
     assert "Post-Quantum Readiness Diagnostics" in captured.out
+
+
+def test_crypto_info_pqc_mode_argument(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["dosev", "--crypto-info", "self-test", "--pqc-mode", "off"])
+    captured = {}
+    monkeypatch.setattr(
+        "dosev.cli.cryptoinfo.get_crypto_info",
+        lambda self_test=False, pqc_mode="auto": captured.update(
+            self_test=self_test, pqc_mode=pqc_mode
+        ) or {},
+    )
+    monkeypatch.setattr(
+        "dosev.cli.cryptoinfo.format_crypto_info",
+        lambda info: "diagnostics",
+    )
+    try:
+        main()
+    except SystemExit as e:
+        assert e.code == 0
+    assert captured == {"self_test": True, "pqc_mode": "off"}
+
+
+def test_crypto_info_loads_pqc_mode_from_custom_config(monkeypatch, tmp_path):
+    config_path = tmp_path / "dosev.conf"
+    config_path.write_text("[security]\npqc_mode = off\n", encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["dosev", "--crypto-info", "--config", str(config_path)],
+    )
+    captured = {}
+    monkeypatch.setattr(
+        "dosev.cli.cryptoinfo.get_crypto_info",
+        lambda self_test=False, pqc_mode="auto": captured.update(pqc_mode=pqc_mode) or {},
+    )
+    monkeypatch.setattr("dosev.cli.cryptoinfo.format_crypto_info", lambda info: "diagnostics")
+    main()
+    assert captured["pqc_mode"] == "off"
+
+
+def test_crypto_info_explicit_pqc_mode_overrides_custom_config(monkeypatch, tmp_path):
+    config_path = tmp_path / "dosev.conf"
+    config_path.write_text("[security]\npqc_mode = off\n", encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["dosev", "--crypto-info", "--config", str(config_path), "--pqc-mode", "auto"],
+    )
+    captured = {}
+    monkeypatch.setattr(
+        "dosev.cli.cryptoinfo.get_crypto_info",
+        lambda self_test=False, pqc_mode="auto": captured.update(pqc_mode=pqc_mode) or {},
+    )
+    monkeypatch.setattr("dosev.cli.cryptoinfo.format_crypto_info", lambda info: "diagnostics")
+    main()
+    assert captured["pqc_mode"] == "auto"
+
+
+@pytest.mark.parametrize("contents", ["not an ini file", "[security]\npqc_mode = invalid\n"])
+def test_crypto_info_missing_or_invalid_config_falls_back_auto(monkeypatch, tmp_path, contents):
+    config_path = tmp_path / "dosev.conf"
+    config_path.write_text(contents, encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["dosev", "--crypto-info", "--config", str(config_path)],
+    )
+    captured = {}
+    monkeypatch.setattr(
+        "dosev.cli.cryptoinfo.get_crypto_info",
+        lambda self_test=False, pqc_mode="auto": captured.update(pqc_mode=pqc_mode) or {},
+    )
+    monkeypatch.setattr("dosev.cli.cryptoinfo.format_crypto_info", lambda info: "diagnostics")
+    main()
+    assert captured["pqc_mode"] == "auto"
+
+
+def test_crypto_info_missing_config_falls_back_auto(monkeypatch, tmp_path):
+    missing = tmp_path / "missing.conf"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["dosev", "--crypto-info", "--config", str(missing)],
+    )
+    captured = {}
+    monkeypatch.setattr(
+        "dosev.cli.cryptoinfo.get_crypto_info",
+        lambda self_test=False, pqc_mode="auto": captured.update(pqc_mode=pqc_mode) or {},
+    )
+    monkeypatch.setattr("dosev.cli.cryptoinfo.format_crypto_info", lambda info: "diagnostics")
+    main()
+    assert captured["pqc_mode"] == "auto"

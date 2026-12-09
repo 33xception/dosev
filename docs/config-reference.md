@@ -45,7 +45,7 @@ All upstreams are now defined in the `[upstreams]` section (see below).
 |--------|------|---------|-------------|
 | `ttl` | int | `300` | TTL (seconds) for positive cache entries. |
 | `max_size` | int | `1024` | Maximum number of cache entries. |
-| `negative_ttl` | int | `5` | TTL for negative (NXDOMAIN) cache entries (used when SOA MINIMUM is not available). |
+| `negative_ttl` | int | `5` | Maximum TTL for negative-cache entries. The effective TTL is the minimum of the SOA RRset TTL, SOA.MINIMUM, this setting, and the shortest non-SOA RRset TTL in the response. Negative responses without a qualifying SOA are not cached. |
 
 ---
 ### `[timeouts]`
@@ -105,7 +105,7 @@ All upstreams are now defined in the `[upstreams]` section (see below).
 | `dnssec_chain_validation` | bool | `true` | Enable the recursive chain-of-trust validation (fetches DS/DNSKEY). If false, falls back to the legacy static validation using only the root anchor. |
 | `dnssec_max_iterations` | int | `100` | Maximum number of iterations (validation steps) to prevent infinite loops (RFC 9276). |
 | `dns_scrub_unsolicited_ns` | bool | `true` | Scrub unsolicited NS records from authority section to prevent cache poisoning (RFC 2181 Section 5.4.1, CVE-2025-11411). |
-| `pqc_mode` | string | `auto` | Post-quantum cryptography mode. `auto`: use PQ groups when available (requires OpenSSL >= 3.5, logs warning if unavailable). `off`: disable PQ groups. **Not hot-reloadable**. |
+| `pqc_mode` | string | `auto` | `auto`: leave Python ssl/aioquic stack defaults unchanged. `off`: restrict callable Python ssl contexts to classical groups; aioquic has no public group control. Reload affects newly created DoT/DoH1.1/DoH2 contexts; existing H2/H3/QUIC pools keep old contexts until recycled, and listener contexts require restart. |
 | `pinned_certs` | string | `""` | Comma-separated `hostname=sha256` pins for TLS connections. |
 | `rebind_protection` | bool | `false` | Enable rebinding protection. |
 | `rebind_action` | string | `strip` | `strip` or `block` when private IPs are detected. |

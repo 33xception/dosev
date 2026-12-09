@@ -153,6 +153,7 @@ async def test_run_server_starts_udp_and_tcp_listeners(monkeypatch):
 
     async def fake_start_doh_server(holder, listen_ip, listen_port, doh_path, ssl_context):
         called['doh_started'] = True
+        called['doh_ssl_context'] = ssl_context
         class FakeDohRunner:
             async def cleanup(self):
                 pass
@@ -163,7 +164,7 @@ async def test_run_server_starts_udp_and_tcp_listeners(monkeypatch):
     monkeypatch.setattr(loop, "add_signal_handler", lambda *args, **kwargs: None)
     monkeypatch.setattr("asyncio.start_server", fake_start_server)
     monkeypatch.setattr("dosev.server._start_doh_server", fake_start_doh_server)
-    monkeypatch.setattr("dosev.server._create_ssl_context", lambda cert, key: ssl.create_default_context(ssl.Purpose.CLIENT_AUTH))
+    monkeypatch.setattr("dosev.server._create_ssl_context", lambda cert, key, pqc_mode="auto": ssl.create_default_context(ssl.Purpose.CLIENT_AUTH))
     monkeypatch.setattr("dosev.server._drop_dns_privileges", lambda *args, **kwargs: None)
 
     task = asyncio.create_task(run_server(
@@ -187,6 +188,7 @@ async def test_run_server_starts_udp_and_tcp_listeners(monkeypatch):
         pass
 
     assert called.get('udp_started') is True
+    assert isinstance(called.get('doh_ssl_context'), ssl.SSLContext)
     assert called.get('tcp_started') is True
     assert called.get('dot_started') is True
     assert called.get('doh_started') is True

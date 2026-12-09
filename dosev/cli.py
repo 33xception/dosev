@@ -17,8 +17,10 @@ def main() -> None:
                         help="Validate the configuration and exit without starting the server")
     parser.add_argument("--version", action="store_true",
                         help="Show version and exit")
-    parser.add_argument("--crypto-info", action="store_true",
-                        help="Show crypto environment diagnostics and exit (no config file needed)")
+    parser.add_argument("--crypto-info", nargs="?", const="summary", metavar="self-test",
+                        help="Show crypto environment diagnostics and optionally run loopback self-tests")
+    parser.add_argument("--pqc-mode", choices=("auto", "off"), default=None,
+                        help="PQC mode used by --crypto-info status and self-test (default: config value or auto)")
     args = parser.parse_args()
 
     if args.version:
@@ -30,7 +32,15 @@ def main() -> None:
         return
 
     if args.crypto_info:
-        info = cryptoinfo.get_crypto_info()
+        self_test = args.crypto_info == "self-test"
+        pqc_mode = args.pqc_mode
+        if pqc_mode is None:
+            try:
+                config = load_config(args.config) if os.path.exists(args.config) else {}
+                pqc_mode = config.get("pqc_mode", "auto")
+            except Exception:
+                pqc_mode = "auto"
+        info = cryptoinfo.get_crypto_info(self_test=self_test, pqc_mode=pqc_mode)
         print(cryptoinfo.format_crypto_info(info))
         return
 

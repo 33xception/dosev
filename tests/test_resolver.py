@@ -12,6 +12,7 @@ import socket
 import random
 import pytest
 import ssl
+import httpx
 from typing import List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -591,9 +592,41 @@ async def test_process_upstream_response_returns_servfail_on_bogus_dnssec_result
 
 # ---------- Negative Caching ----------
 @pytest.mark.asyncio
+async def test_negative_cache_soa_ttl_is_lower_than_minimum(resolver):
+    soa_rr = dns.rrset.from_text(
+        "example.com.", 10, dns.rdataclass.IN, dns.rdatatype.SOA,
+        "ns1.example.com. admin.example.com. 20250101 3600 1800 604800 3600",
+    )
+    resp = dns.message.make_response(dns.message.make_query("nxdomain.example.com", "A"))
+    resp.set_rcode(dns.rcode.NXDOMAIN)
+    resp.authority.append(soa_rr)
+    ttl = resolver._extract_soa_minimum(resp.to_wire(), "nxdomain.example.com")
+    assert ttl == 10
+
+
+@pytest.mark.asyncio
+async def test_negative_cache_cap_is_applied_when_stored_directly(resolver):
+    resolver.negative_cache_ttl = 5
+    query = dns.message.make_query("nxdomain.example.com", "A")
+    resp = dns.message.make_response(query)
+    resp.set_rcode(dns.rcode.NXDOMAIN)
+    resp.authority.append(dns.rrset.from_text(
+        "example.com.", 60, dns.rdataclass.IN, dns.rdatatype.SOA,
+        "ns1.example.com. admin.example.com. 20250101 3600 1800 604800 60",
+    ))
+    key = ("nxdomain.example.com.", dns.rdatatype.A, "global")
+    await resolver._negative_cache_set(key, resp.to_wire(), ttl=60)
+    stored = await resolver._negative_cache_get(key)
+    assert stored is not None
+    msg = dns.message.from_wire(stored)
+    soa = next(rrset for rrset in msg.authority if rrset.rdtype == dns.rdatatype.SOA)
+    assert soa.ttl == 5
+
+
+@pytest.mark.asyncio
 async def test_negative_cache_uses_soa_minimum(resolver):
     resolver.negative_cache_ttl = 5
-    query = dns.message.make_query("nxdomain.example", "A")
+    query = dns.message.make_query("nxdomain.example.com", "A")
     qwire = query.to_wire()
 
     soa_rr = dns.rrset.from_text(
@@ -616,7 +649,7 @@ async def test_negative_cache_uses_soa_minimum(resolver):
     assert msg1.rcode() == dns.rcode.NXDOMAIN
 
     # Check cache was populated with trailing dot matching `resolver.py` cache logic
-    qname = "nxdomain.example."
+    qname = "nxdomain.example.com."
     qtype = dns.rdatatype.A
     key = (qname.lower(), qtype, "global")
     entry = await resolver._negative_cache_get(key)
@@ -1206,6 +1239,65 @@ async def test_forward_tls_ssl_zero_return():
 
 
 # ---------- Forward HTTPS Edge Cases ----------
+@pytest.mark.asyncio
+async def test_doh11_uses_system_trust_context_factory(monkeypatch):
+    resolver = DNSResolver(upstreams=[{"address": "example.com", "protocol": "https", "port": 443}])
+    calls = []
+    def fake_client_context(mode):
+        calls.append((mode, None))
+        return ssl.create_default_context()
+    monkeypatch.setattr("dosev.resolver.create_client_context", fake_client_context)
+    certifi_calls = []
+    monkeypatch.setattr(
+        "dosev.resolver.create_certifi_client_context",
+        lambda mode: certifi_calls.append(mode),
+    )
+
+    reader = AsyncMock()
+    reader.readline = AsyncMock(return_value=b"")
+    writer = MagicMock()
+    writer.get_extra_info = MagicMock(return_value=None)
+    writer.close = MagicMock()
+    writer.wait_closed = AsyncMock()
+
+    async def fake_open_connection(*args, **kwargs):
+        return reader, writer
+
+    monkeypatch.setattr("asyncio.open_connection", fake_open_connection)
+    try:
+        await resolver._forward_https1(b"\x00", "example.com", 443, "example.com", "/dns-query", None)
+    except Exception:
+        pass
+    assert calls == [(resolver.pqc_mode, None)]
+    assert certifi_calls == []
+
+
+@pytest.mark.asyncio
+async def test_doh2_uses_system_trust_context_factory(monkeypatch):
+    resolver = DNSResolver(upstreams=[{"address": "example.com", "protocol": "https", "port": 443}])
+    calls = []
+    def fake_client_context(mode):
+        calls.append((mode, None))
+        return ssl.create_default_context()
+    monkeypatch.setattr("dosev.resolver.create_client_context", fake_client_context)
+    certifi_calls = []
+    monkeypatch.setattr(
+        "dosev.resolver.create_certifi_client_context",
+        lambda mode: certifi_calls.append(mode),
+    )
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: MagicMock())
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: AsyncMock())
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(side_effect=Exception("stop"))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: mock_client)
+
+    try:
+        await resolver._forward_https2(b"\x00", "example.com", 443, "example.com", "/dns-query", None)
+    except Exception:
+        pass
+    assert calls == [(resolver.pqc_mode, None)]
+    assert certifi_calls == []
+
 @pytest.mark.asyncio
 async def test_forward_https1_chunked_response():
     resolver = DNSResolver(
@@ -1999,6 +2091,44 @@ def test_scrub_keeps_valid_ns_parent_zone(resolver_with_scrub):
     assert len(ns_records) == 1
 
 
+def test_scrub_referral_names_are_case_insensitive(resolver_with_scrub):
+    query = dns.message.make_query("WWW.Example.COM", "A")
+    resp = dns.message.make_response(query)
+    resp.authority.append(dns.rrset.from_text(
+        "EXAMPLE.COM.", 300, "IN", "NS", "Ns1.Example.COM.",
+    ))
+    resp.additional.append(dns.rrset.from_text(
+        "ns1.example.com.", 300, "IN", "A", "192.0.2.53",
+    ))
+
+    msg = dns.message.from_wire(
+        resolver_with_scrub._scrub_authority_section(resp.to_wire(), "www.example.com")
+    )
+    assert any(rrset.rdtype == dns.rdatatype.NS for rrset in msg.authority)
+    assert any(rrset.name.to_text().lower() == "ns1.example.com." for rrset in msg.additional)
+
+
+def test_scrub_preserves_partial_cname_referral_glue(resolver_with_scrub):
+    query = dns.message.make_query("alias.example.com", "A")
+    resp = dns.message.make_response(query)
+    resp.flags |= dns.flags.AA
+    resp.answer.append(dns.rrset.from_text(
+        "alias.example.com.", 300, "IN", "CNAME", "www.example.com.",
+    ))
+    resp.authority.append(dns.rrset.from_text(
+        "example.com.", 300, "IN", "NS", "ns1.example.com.",
+    ))
+    resp.additional.append(dns.rrset.from_text(
+        "ns1.example.com.", 300, "IN", "A", "192.0.2.53",
+    ))
+
+    msg = dns.message.from_wire(
+        resolver_with_scrub._scrub_authority_section(resp.to_wire(), "alias.example.com")
+    )
+    assert any(rrset.rdtype == dns.rdatatype.NS for rrset in msg.authority)
+    assert any(rrset.name.to_text() == "ns1.example.com." for rrset in msg.additional)
+
+
 def test_scrub_keeps_root_ns(resolver_with_scrub):
     query = dns.message.make_query("example.com", "A")
     resp = dns.message.make_response(query)
@@ -2058,6 +2188,376 @@ def test_scrub_keeps_non_ns_records(resolver_with_scrub):
 
     rrsig_records = [rr for rr in msg.authority if rr.rdtype == dns.rdatatype.RRSIG]
     assert len(rrsig_records) == 1
+
+
+def test_scrub_preserves_ancestor_soa_and_removes_unrelated_soa(resolver_with_scrub_fixture):
+    query = dns.message.make_query("www.example.com", "A")
+    resp = dns.message.make_response(query)
+    resp.authority.append(dns.rrset.from_text(
+        "example.com.", 300, "IN", "SOA",
+        "ns.example.com. admin.example.com. 1 3600 900 604800 60",
+    ))
+    resp.authority.append(dns.rrset.from_text(
+        "unrelated.test.", 300, "IN", "SOA",
+        "ns.unrelated.test. admin.unrelated.test. 1 3600 900 604800 60",
+    ))
+
+    msg = dns.message.from_wire(
+        resolver_with_scrub_fixture._scrub_authority_section(resp.to_wire(), "www.example.com")
+    )
+    soa_owners = [rrset.name.to_text() for rrset in msg.authority if rrset.rdtype == dns.rdatatype.SOA]
+    assert soa_owners == ["example.com."]
+
+
+def test_scrub_preserves_delegation_glue_and_removes_unrelated_additional(resolver_with_scrub_fixture):
+    query = dns.message.make_query("www.example.com", "A")
+    resp = dns.message.make_response(query)
+    resp.authority.append(dns.rrset.from_text(
+        "example.com.", 300, "IN", "NS", "ns1.example.com.",
+    ))
+    resp.additional.append(dns.rrset.from_text(
+        "ns1.example.com.", 300, "IN", "A", "192.0.2.53",
+    ))
+    resp.additional.append(dns.rrset.from_text(
+        "ns1.unrelated.test.", 300, "IN", "A", "198.51.100.53",
+    ))
+
+    msg = dns.message.from_wire(
+        resolver_with_scrub_fixture._scrub_authority_section(resp.to_wire(), "www.example.com")
+    )
+    additional_names = [rrset.name.to_text() for rrset in msg.additional]
+    assert "ns1.example.com." in additional_names
+    assert "ns1.unrelated.test." not in additional_names
+
+
+def test_scrub_rejects_non_address_record_under_ns_owner(resolver_with_scrub_fixture):
+    query = dns.message.make_query("www.example.com", "A")
+    resp = dns.message.make_response(query)
+    resp.authority.append(dns.rrset.from_text(
+        "example.com.", 300, "IN", "NS", "ns1.example.com.",
+    ))
+    resp.additional.append(dns.rrset.from_text(
+        "ns1.example.com.", 300, "IN", "TXT", "not-glue",
+    ))
+
+    msg = dns.message.from_wire(
+        resolver_with_scrub_fixture._scrub_authority_section(resp.to_wire(), "www.example.com")
+    )
+    assert not any(rrset.rdtype == dns.rdatatype.TXT for rrset in msg.additional)
+
+
+def test_scrub_drops_ns_in_non_referral_authority(resolver_with_scrub_fixture):
+    query = dns.message.make_query("www.example.com", "A")
+    resp = dns.message.make_response(query)
+    resp.set_rcode(dns.rcode.NOERROR)
+    resp.flags |= dns.flags.AA
+    resp.answer.append(dns.rrset.from_text(
+        "www.example.com.", 300, "IN", "A", "192.0.2.10",
+    ))
+    resp.authority.append(dns.rrset.from_text(
+        "example.com.", 300, "IN", "NS", "ns1.example.com.",
+    ))
+    resp.additional.append(dns.rrset.from_text(
+        "ns1.example.com.", 300, "IN", "A", "192.0.2.53",
+    ))
+
+    msg = dns.message.from_wire(
+        resolver_with_scrub_fixture._scrub_authority_section(resp.to_wire(), "www.example.com")
+    )
+    assert not any(rrset.rdtype == dns.rdatatype.NS for rrset in msg.authority)
+    assert not any(rrset.name.to_text() == "ns1.example.com." for rrset in msg.additional)
+
+
+def test_scrub_drops_root_ns_in_non_referral_response(resolver_with_scrub_fixture):
+    query = dns.message.make_query("www.example.com", "A")
+    resp = dns.message.make_response(query)
+    resp.flags |= dns.flags.AA
+    resp.answer.append(dns.rrset.from_text(
+        "www.example.com.", 300, "IN", "A", "192.0.2.10",
+    ))
+    resp.authority.append(dns.rrset.from_text(
+        ".", 300, "IN", "NS", "a.root-servers.net.",
+    ))
+
+    msg = dns.message.from_wire(
+        resolver_with_scrub_fixture._scrub_authority_section(resp.to_wire(), "www.example.com")
+    )
+    assert not any(rrset.rdtype == dns.rdatatype.NS for rrset in msg.authority)
+
+
+def test_scrub_keeps_root_ns_only_for_bare_root_referral(resolver_with_scrub_fixture):
+    query = dns.message.make_query("www.example.com", "A")
+    resp = dns.message.make_response(query)
+    resp.authority.append(dns.rrset.from_text(
+        ".", 300, "IN", "NS", "a.root-servers.net.",
+    ))
+
+    msg = dns.message.from_wire(
+        resolver_with_scrub_fixture._scrub_authority_section(resp.to_wire(), "www.example.com")
+    )
+    assert any(rrset.rdtype == dns.rdatatype.NS and rrset.name == dns.name.root for rrset in msg.authority)
+
+
+@pytest.mark.asyncio
+async def test_scrub_removes_arbitrary_descendant_additional_and_preserves_opt(resolver_with_scrub_fixture):
+    query = dns.message.make_query("www.example.com", "A")
+    query.use_edns(payload=1232, options=[dns.edns.GenericOption(65001, b"x")])
+    resp = dns.message.make_response(query)
+    resp.set_rcode(dns.rcode.NXDOMAIN)
+    resp.authority.append(dns.rrset.from_text(
+        "example.com.", 300, "IN", "SOA",
+        "ns.example.com. admin.example.com. 1 3600 900 604800 60",
+    ))
+    resp.additional.append(dns.rrset.from_text(
+        "foo.www.example.com.", 300, "IN", "A", "192.0.2.99",
+    ))
+    resp.use_edns(payload=1232, options=[dns.edns.GenericOption(65001, b"x")])
+
+    scrubbed = resolver_with_scrub_fixture._scrub_authority_section(resp.to_wire(), "www.example.com")
+    msg = dns.message.from_wire(scrubbed)
+    additional_names = [rrset.name.to_text() for rrset in msg.additional]
+    assert "foo.www.example.com." not in additional_names
+    assert len(msg.options) == 1
+    assert msg.options[0].otype == 65001
+
+    key = ("www.example.com.", dns.rdatatype.A, "global")
+    await resolver_with_scrub_fixture._negative_cache_set(
+        key,
+        scrubbed,
+        ttl=5,
+    )
+    cached = await resolver_with_scrub_fixture._negative_cache_get(key)
+    assert cached is not None
+    cached_msg = dns.message.from_wire(cached)
+    assert all(
+        rrset.name.to_text() != "foo.www.example.com."
+        for rrset in cached_msg.additional
+    )
+
+
+def test_set_response_ttl_preserves_non_soa_ceilings(resolver):
+    query = dns.message.make_query("nxdomain.example.com", "A")
+    resp = dns.message.make_response(query)
+    resp.set_rcode(dns.rcode.NXDOMAIN)
+    resp.answer.append(dns.rrset.from_text(
+        "alias.example.com.", 5, "IN", "CNAME", "target.example.com.",
+    ))
+    resp.answer.append(dns.rrset.from_text(
+        "target.example.com.", 7, "IN", "CNAME", "end.example.com.",
+    ))
+    resp.authority.append(dns.rrset.from_text(
+        "example.com.", 300, "IN", "SOA",
+        "ns.example.com. admin.example.com. 1 3600 900 604800 60",
+    ))
+
+    rewritten = dns.message.from_wire(resolver._set_response_ttl(resp.to_wire(), 60))
+    cnames = [rrset for rrset in rewritten.answer if rrset.rdtype == dns.rdatatype.CNAME]
+    assert [rrset.ttl for rrset in cnames] == [5, 7]
+    soa = next(rrset for rrset in rewritten.authority if rrset.rdtype == dns.rdatatype.SOA)
+    assert soa.ttl == 60
+
+
+@pytest.mark.asyncio
+async def test_sync_negative_cache_honors_effective_expiry(monkeypatch, resolver):
+    from cachetools import TTLCache
+    resolver._cache_is_sync = True
+    resolver._negative_cache = TTLCache(maxsize=10, ttl=300)
+    resolver.negative_cache_ttl = 300
+    now = [1000.0]
+    monkeypatch.setattr("dosev.resolver.time.time", lambda: now[0])
+    response = dns.message.make_response(dns.message.make_query("nxdomain.example.com", "A"))
+    response.set_rcode(dns.rcode.NXDOMAIN)
+    response.authority.append(dns.rrset.from_text(
+        "example.com.", 300, "IN", "SOA",
+        "ns.example.com. admin.example.com. 1 3600 900 604800 300",
+    ))
+    key = ("nxdomain.example.com.", dns.rdatatype.A, "global")
+
+    await resolver._negative_cache_set(key, response.to_wire(), ttl=10)
+    assert await resolver._negative_cache_get(key) is not None
+    now[0] = 1009.0
+    assert await resolver._negative_cache_get(key) is not None
+    now[0] = 1010.0
+    assert await resolver._negative_cache_get(key) is None
+    assert key not in resolver._negative_cache
+
+
+@pytest.mark.asyncio
+async def test_sync_negative_cache_bounded_by_short_cname(monkeypatch, resolver):
+    from cachetools import TTLCache
+    resolver._cache_is_sync = True
+    resolver._negative_cache = TTLCache(maxsize=10, ttl=300)
+    resolver.negative_cache_ttl = 300
+    now = [3000.0]
+    monkeypatch.setattr("dosev.resolver.time.time", lambda: now[0])
+    query = dns.message.make_query("nxdomain.example.com", "A")
+    response = dns.message.make_response(query)
+    response.set_rcode(dns.rcode.NXDOMAIN)
+    response.answer.append(dns.rrset.from_text(
+        "nxdomain.example.com.", 5, "IN", "CNAME", "target.example.com.",
+    ))
+    response.authority.append(dns.rrset.from_text(
+        "example.com.", 60, "IN", "SOA",
+        "ns.example.com. admin.example.com. 1 3600 900 604800 60",
+    ))
+    key = ("nxdomain.example.com.", dns.rdatatype.A, "global")
+
+    await resolver._negative_cache_set(key, response.to_wire(), ttl=60)
+    assert await resolver._negative_cache_get(key) is not None
+    now[0] = 3004.0
+    assert await resolver._negative_cache_get(key) is not None
+    now[0] = 3005.0
+    assert await resolver._negative_cache_get(key) is None
+
+
+@pytest.mark.asyncio
+async def test_async_negative_cache_honors_effective_expiry(monkeypatch, resolver):
+    resolver._cache_is_sync = False
+    resolver._negative_cache = AsyncTTLCache(maxsize=10, ttl=300)
+    resolver.negative_cache_ttl = 300
+    now = [2000.0]
+    monkeypatch.setattr("dosev.resolver.time.time", lambda: now[0])
+    response = dns.message.make_response(dns.message.make_query("nxdomain.example.com", "A"))
+    response.set_rcode(dns.rcode.NXDOMAIN)
+    response.authority.append(dns.rrset.from_text(
+        "example.com.", 300, "IN", "SOA",
+        "ns.example.com. admin.example.com. 1 3600 900 604800 300",
+    ))
+    key = ("nxdomain.example.com.", dns.rdatatype.A, "global")
+
+    await resolver._negative_cache_set(key, response.to_wire(), ttl=10)
+    assert await resolver._negative_cache_get(key) is not None
+    now[0] = 2009.0
+    assert await resolver._negative_cache_get(key) is not None
+    now[0] = 2010.0
+    assert await resolver._negative_cache_get(key) is None
+
+
+@pytest.mark.asyncio
+async def test_async_negative_cache_bounded_by_short_cname(monkeypatch, resolver):
+    resolver._cache_is_sync = False
+    resolver._negative_cache = AsyncTTLCache(maxsize=10, ttl=300)
+    resolver.negative_cache_ttl = 300
+    now = [4000.0]
+    monkeypatch.setattr("dosev.resolver.time.time", lambda: now[0])
+    response = dns.message.make_response(dns.message.make_query("nxdomain.example.com", "A"))
+    response.set_rcode(dns.rcode.NXDOMAIN)
+    response.answer.append(dns.rrset.from_text(
+        "nxdomain.example.com.", 5, "IN", "CNAME", "target.example.com.",
+    ))
+    response.authority.append(dns.rrset.from_text(
+        "example.com.", 60, "IN", "SOA",
+        "ns.example.com. admin.example.com. 1 3600 900 604800 60",
+    ))
+    key = ("nxdomain.example.com.", dns.rdatatype.A, "global")
+
+    await resolver._negative_cache_set(key, response.to_wire(), ttl=60)
+    assert await resolver._negative_cache_get(key) is not None
+    now[0] = 4004.0
+    assert await resolver._negative_cache_get(key) is not None
+    now[0] = 4005.0
+    assert await resolver._negative_cache_get(key) is None
+
+
+@pytest.mark.asyncio
+async def test_sync_negative_cache_replacement_uses_new_expiry(monkeypatch, resolver):
+    from cachetools import TTLCache
+    resolver._cache_is_sync = True
+    resolver._negative_cache = TTLCache(maxsize=10, ttl=300)
+    resolver.negative_cache_ttl = 300
+    now = [5000.0]
+    monkeypatch.setattr("dosev.resolver.time.time", lambda: now[0])
+    key = ("nxdomain.example.com.", dns.rdatatype.A, "global")
+
+    def response(cname_ttl):
+        msg = dns.message.make_response(dns.message.make_query("nxdomain.example.com", "A"))
+        msg.set_rcode(dns.rcode.NXDOMAIN)
+        msg.answer.append(dns.rrset.from_text(
+            "nxdomain.example.com.", cname_ttl, "IN", "CNAME", "target.example.com.",
+        ))
+        msg.authority.append(dns.rrset.from_text(
+            "example.com.", 60, "IN", "SOA",
+            "ns.example.com. admin.example.com. 1 3600 900 604800 60",
+        ))
+        return msg.to_wire()
+
+    await resolver._negative_cache_set(key, response(5), ttl=60)
+    now[0] = 5002.0
+    await resolver._negative_cache_set(key, response(20), ttl=60)
+    now[0] = 5010.0
+    assert await resolver._negative_cache_get(key) is not None
+    now[0] = 5022.0
+    assert await resolver._negative_cache_get(key) is None
+
+
+@pytest.mark.asyncio
+async def test_negative_cache_additional_records_do_not_cross_qname_cache_keys(monkeypatch):
+    resolver = DNSResolver(
+        upstreams=[{"address": "127.0.0.1", "protocol": "udp", "port": 53, "ip": "127.0.0.1"}],
+        negative_cache_ttl=5,
+        scrub_unsolicited_ns=True,
+    )
+    calls = []
+
+    async def fake_forward_udp(data, upstream):
+        query = dns.message.from_wire(data)
+        qname = query.question[0].name.to_text()
+        calls.append(qname)
+        if qname == "www.example.com.":
+            resp = dns.message.make_response(query)
+            resp.set_rcode(dns.rcode.NXDOMAIN)
+            resp.authority.append(dns.rrset.from_text(
+                "example.com.", 60, "IN", "SOA",
+                "ns.example.com. admin.example.com. 1 3600 900 604800 60",
+            ))
+            resp.additional.append(dns.rrset.from_text(
+                "foo.www.example.com.", 300, "IN", "A", "192.0.2.99",
+            ))
+            return resp.to_wire()
+        resp = dns.message.make_response(query)
+        resp.answer.append(dns.rrset.from_text(
+            qname, 60, "IN", "A", "192.0.2.123",
+        ))
+        return resp.to_wire()
+
+    resolver._forward_udp = fake_forward_udp
+    first = dns.message.make_query("www.example.com", "A").to_wire()
+    first_result = await resolver.forward_dns_query(first)
+    first_msg = dns.message.from_wire(first_result)
+    assert first_msg.rcode() == dns.rcode.NXDOMAIN
+    assert not any(rrset.name.to_text() == "foo.www.example.com." for rrset in first_msg.additional)
+
+    second = dns.message.make_query("foo.www.example.com", "A").to_wire()
+    second_result = await resolver.forward_dns_query(second)
+    second_msg = dns.message.from_wire(second_result)
+    assert second_msg.rcode() == dns.rcode.NOERROR
+    assert any(rr.rdtype == dns.rdatatype.A for rr in second_msg.answer)
+    assert calls == ["www.example.com.", "foo.www.example.com."]
+
+
+@pytest.mark.asyncio
+async def test_negative_cache_zero_ttl_not_cached(resolver):
+    resolver.negative_cache_ttl = 5
+    key = ("nxdomain.example.com.", dns.rdatatype.A, "global")
+    await resolver._negative_cache_set(key, dns.message.make_response(
+        dns.message.make_query("nxdomain.example.com", "A")
+    ).to_wire(), ttl=0)
+    assert await resolver._negative_cache_get(key) is None
+
+
+def test_negative_cache_soa_uses_closest_ancestor(resolver_with_scrub_fixture):
+    query = dns.message.make_query("www.example.com", "A")
+    resp = dns.message.make_response(query)
+    resp.authority.append(dns.rrset.from_text(
+        "com.", 300, "IN", "SOA",
+        "ns.com. admin.com. 1 3600 900 604800 300",
+    ))
+    resp.authority.append(dns.rrset.from_text(
+        "example.com.", 300, "IN", "SOA",
+        "ns.example.com. admin.example.com. 1 3600 900 604800 60",
+    ))
+    ttl = resolver_with_scrub_fixture._extract_soa_minimum(resp.to_wire(), "www.example.com")
+    assert ttl == 60
 
 
 # ---------- Upstream Resolution ----------

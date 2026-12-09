@@ -59,7 +59,7 @@ dns_enable_http3 = false
 ttl = 300
 # Maximum number of entries in the cache.
 max_size = 1024
-# Negative cache TTL (seconds) – used when SOA MINIMUM is not available.
+# Maximum negative-cache TTL (seconds). Effective TTL is SOA-derived and capped here.
 negative_ttl = 5
 
 # ============================================================================
@@ -154,12 +154,15 @@ dns_scrub_unsolicited_ns = true
 
 # ---------- Post-Quantum Cryptography ----------
 # pqc_mode controls post-quantum TLS group selection for encrypted transports (DoT/DoH/DoQ).
-# - auto: Use hybrid X25519MLKEM768+X25519 groups where supported (requires OpenSSL >= 3.5)
-# - off: Use only classical ECDHE groups (default behavior)
-# Note: Python's ssl module does not expose group control APIs. To use hybrid groups,
-# you must set OPENSSL_CONF environment variable before starting dosev.
-# Example: OPENSSL_CONF=/etc/ssl/openssl-pq.cnf dosev
-# The setting is NOT hot-reloadable; it only affects the startup warning.
+# - auto: Do not override TLS groups; use stack/library defaults. On verified Python 3.15/OpenSSL 3.5
+#         builds this includes the X25519MLKEM768 hybrid group.
+# - off: Restrict Python ssl TLS contexts to classical groups where set_groups is available.
+#         aioquic (DoH/3 and DoQ) has no public QuicConfiguration group control, so off cannot be
+#         enforced for those transports and is reported clearly at startup.
+# A reload changes the mode used by newly created DoT/DoH/1.1/DoH/2 contexts. Existing H2
+# HTTPX clients and H3/QUIC pool entries keep their old context until recycled; DoT listener
+# and DoH listener SSL contexts are created once at startup and require restart to change.
+# There is no require mode.
 pqc_mode = auto
 
 # Certificate pinning: comma‑separated list of host=sha256(der) pairs.

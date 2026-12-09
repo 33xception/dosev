@@ -51,115 +51,43 @@ class TestPqcModeConfig:
 
 
 class TestPqcModeStartupWarning:
-    """Tests for pqc_mode startup warnings."""
+    """Tests for real pqc_mode startup log records."""
 
-    def test_no_warning_when_openssl_35_plus(self):
-        """Test that no warning is emitted when OpenSSL >= 3.5."""
-        # We need to patch ssl before importing dosev.resolver
-        # Since we can't reimport, we need to directly mock the values
-        import dosev.resolver as resolver_module
-        
-        warning_messages = []
-        original_warning = logging.Logger.warning
-        original_version_info = resolver_module.ssl.OPENSSL_VERSION_INFO
-        original_version = resolver_module.ssl.OPENSSL_VERSION
-        
-        def mock_warning(self, msg, *args, **kwargs):
-            warning_messages.append(msg)
-            return original_warning(self, msg, *args, **kwargs)
-        
-        # Temporarily set the ssl version to 3.5+
-        resolver_module.ssl.OPENSSL_VERSION_INFO = (3, 5, 0, 0, 0)
-        resolver_module.ssl.OPENSSL_VERSION = "OpenSSL 3.5.0"
-        
-        try:
-            with patch.object(logging.Logger, 'warning', mock_warning):
-                resolver = DNSResolver(
-                    upstreams=[{"address": "1.1.1.1", "protocol": "udp"}],
-                    pqc_mode='auto',
-                )
-                
-            # Filter for PQC-related warnings
-            pqc_warnings = [msg for msg in warning_messages if 'OPENSSL_CONF' in msg or 'PQC' in msg or 'post-quantum' in msg]
-            assert len(pqc_warnings) == 0
-        finally:
-            resolver_module.ssl.OPENSSL_VERSION_INFO = original_version_info
-            resolver_module.ssl.OPENSSL_VERSION = original_version
+    @pytest.fixture(autouse=True)
+    def reset_startup_log(self):
+        import dosev.tls as tls_module
+        tls_module._startup_status_logged = set()
+        yield
+        tls_module._startup_status_logged = set()
 
-    def test_warning_when_openssl_less_than_35(self):
-        """Test that warning is emitted when OpenSSL < 3.5."""
-        import dosev.resolver as resolver_module
-        
-        warning_messages = []
-        original_version_info = resolver_module.ssl.OPENSSL_VERSION_INFO
-        original_version = resolver_module.ssl.OPENSSL_VERSION
-        
-        # Temporarily set the ssl version to < 3.5
-        resolver_module.ssl.OPENSSL_VERSION_INFO = (3, 0, 0, 18, 0)
-        resolver_module.ssl.OPENSSL_VERSION = "OpenSSL 3.0.18"
-        
-        try:
-            # Capture log messages at the module level
-            import logging
-            logger = logging.getLogger("dosev.DNSResolver")
-            original_logger_warning = logger.warning
-            
-            def mock_logger_warning(msg, *args, **kwargs):
-                warning_messages.append(msg)
-                return original_logger_warning(msg, *args, **kwargs)
-            
-            logger.warning = mock_logger_warning
-            
-            resolver = DNSResolver(
-                upstreams=[{"address": "1.1.1.1", "protocol": "udp"}],
-                pqc_mode='auto',
-            )
-            
-            # A warning should have been emitted
-            pqc_warnings = [msg for msg in warning_messages if 'OPENSSL_CONF' in msg or 'PQC' in msg or 'post-quantum' in msg]
-            assert len(pqc_warnings) >= 1
-            assert any('OPENSSL_CONF' in msg for msg in pqc_warnings)
-            assert any('3.5' in msg for msg in pqc_warnings)
-        finally:
-            resolver_module.ssl.OPENSSL_VERSION_INFO = original_version_info
-            resolver_module.ssl.OPENSSL_VERSION = original_version
+    def test_auto_logs_available_group_record(self, caplog):
+        from dosev.tls import get_available_groups
+        groups = get_available_groups(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+        if groups is None:
+            pytest.skip("SSLContext.get_groups unavailable or raised")
+        if "X25519MLKEM768" not in groups:
+            pytest.skip("X25519MLKEM768 absent from SSLContext.get_groups")
+        with caplog.at_level(logging.INFO):
+            DNSResolver(upstreams=[{"address": "1.1.1.1", "protocol": "udp"}], pqc_mode="auto")
+        assert any("X25519MLKEM768 is available" in record.getMessage() for record in caplog.records)
 
-    def test_no_warning_when_pqc_mode_off(self):
-        """Test that no warning is emitted when pqc_mode is 'off'."""
-        import dosev.resolver as resolver_module
-        
-        warning_messages = []
-        original_version_info = resolver_module.ssl.OPENSSL_VERSION_INFO
-        original_version = resolver_module.ssl.OPENSSL_VERSION
-        
-        # Temporarily set the ssl version to < 3.5
-        resolver_module.ssl.OPENSSL_VERSION_INFO = (3, 0, 0, 18, 0)
-        resolver_module.ssl.OPENSSL_VERSION = "OpenSSL 3.0.18"
-        
-        try:
-            # Capture log messages at the module level
-            import logging
-            logger = logging.getLogger("dosev.DNSResolver")
-            original_logger_warning = logger.warning
-            
-            def mock_logger_warning(msg, *args, **kwargs):
-                warning_messages.append(msg)
-                return original_logger_warning(msg, *args, **kwargs)
-            
-            logger.warning = mock_logger_warning
-            
-            resolver = DNSResolver(
-                upstreams=[{"address": "1.1.1.1", "protocol": "udp"}],
-                pqc_mode='off',
-            )
-            
-            # No warning should have been emitted for PQC
-            # (There might be other warnings, but not about PQC)
-            pqc_warnings = [msg for msg in warning_messages if 'pqc' in msg.lower() or 'OPENSSL_CONF' in msg]
-            assert len(pqc_warnings) == 0
-        finally:
-            resolver_module.ssl.OPENSSL_VERSION_INFO = original_version_info
-            resolver_module.ssl.OPENSSL_VERSION = original_version
+    @pytest.mark.skipif(
+        ssl.OPENSSL_VERSION_INFO < (3, 5, 0, 0, 0),
+        reason="Verified ClientHello fallback wording is for OpenSSL >= 3.5",
+    )
+    def test_auto_without_get_groups_logs_verified_capture_on_openssl35(self, monkeypatch, caplog):
+        import dosev.tls as tls_module
+        monkeypatch.setattr(tls_module, "get_available_groups", lambda context: None)
+        with caplog.at_level(logging.INFO):
+            DNSResolver(upstreams=[{"address": "1.1.1.1", "protocol": "udp"}], pqc_mode="auto")
+        assert any("hybrid offer verified on tested builds" in record.getMessage()
+                   for record in caplog.records)
+
+    def test_off_logs_aioquic_not_enforceable(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            DNSResolver(upstreams=[{"address": "1.1.1.1", "protocol": "udp"}], pqc_mode="off")
+        assert any("aioquic" in record.getMessage() and "not enforced" in record.getMessage()
+                   for record in caplog.records)
 
 
 class TestPqcModeReload:

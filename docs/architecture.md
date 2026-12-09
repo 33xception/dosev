@@ -54,13 +54,13 @@ The heart of the system. It manages:
 - **Blocklists & Hosts**: exact-match and suffix-based domain filtering; static A/AAAA overrides.
 - **Upstream management**: supports `failover`, `parallel`, `random`, and `roundrobin` strategies; configured via `load_balancing` in the config. Also includes health checks (circuit breaker) and TCP fallback on truncated UDP responses.
 - **DNSSEC**: validates responses using a trust anchor (bundled or IANA-fetched); caches validation results. Respects the client's CD (Checking Disabled) flag – if set, validation is skipped. Includes **KeyTrap mitigation** (CVE-2023-50387) with configurable limits on signature validations, DNSKEY records, and validation timeouts. **Chain validation** (enabled by default via `dnssec_chain_validation`) recursively fetches DS/DNSKEY records to build the full chain of trust, with crypto operations offloaded to a thread executor (`_CRYPTO_EXECUTOR`) to prevent event loop blocking.
-- **Cache poisoning prevention**: scrubs unsolicited NS records from the authority section (RFC 2181 Section 5.4.1) to prevent injection attacks (CVE-2025-11411). Configurable via `dns_scrub_unsolicited_ns`.
+- **Cache poisoning prevention**: scrubs unsolicited NS/SOA data and out-of-bailiwick additional data while preserving ancestor-zone SOA records needed for negative caching (RFC 5452 and RFC 2308). Configurable via `dns_scrub_unsolicited_ns`.
 - **EDNS0**: parses client subnet and forwards it to upstreams. **ECS support** (enabled by default via `dns_ecs_enabled`) truncates client IPs to privacy-safe prefixes (/24 for IPv4, /56 for IPv6 per RFC 7871) before forwarding to upstreams.
 - **Rate limiting**: token-bucket per client IP, now **actually enforced** in all transport handlers via `_check_rate_limit()`.
 - **Rebinding protection**: strips or blocks private IPs.
 - **Metrics**: collects request counts, errors, and latency.
 - **Request coalescing**: single-flight deduplication for concurrent identical queries, with per-caller ID/CD bit stamping.
-- **Bailiwick verification**: `_is_in_bailiwick()` validates whether record names fall within the queried name's zone of authority (RFC 5452 §3).
+- **Bailiwick verification**: response scrubbing retains ancestor-zone SOA records and authority NS RRsets only in a demonstrable bare or partial referral context. Additional A/AAAA glue is retained only for exact in-bailiwick NS targets. Root NS RRsets are retained only for bare root-referral responses and never authorize additional addresses.
 
 #### Health Checks
 The resolver periodically tests each upstream using a DNS query (default: SOA for root). If an upstream fails `unhealthy_threshold` consecutive checks, it is marked unhealthy and skipped during query routing. After `cooldown` seconds and `healthy_threshold` successful checks, it is restored. If all upstreams are unhealthy, the resolver uses all of them as a fallback.
@@ -75,7 +75,7 @@ New plain TCP upstream connections can use RFC 7413 TCP Fast Open (`tcp_fastopen
 - `_try_upstream(upstream, data) -> bytes` – sends a query to a single upstream, with retries.
 - `_wire_cache_get_valid(key) -> Optional[bytes]` – fetches a cached response, with stale-serve logic.
 - `_dnssec_validate(qname, response) -> None` – validates DNSSEC signatures with KeyTrap mitigation.
-- `_scrub_unsolicited_sections(response, qname) -> bytes` – removes out-of-bailiwick NS records.
+- `_scrub_unsolicited_sections(response, qname) -> bytes` – compatibility wrapper for the production authority/additional scrubber.
 - `_attach_ecs_option(query_data, client_ip) -> bytes` – attaches ECS option to query.
 
 ### 2. Server Layer (dosev/server.py)
@@ -151,33 +151,28 @@ All background tasks are tracked in `_background_tasks` for clean shutdown.
 - **Rebinding protection**: Prevents DNS rebinding attacks by filtering private IPs.
 - **Rate limiting**: Protects against DDoS.
 - **DNSSEC**: Validates response authenticity with KeyTrap mitigation and chain validation.
-- **Cache poisoning prevention**: Scrubs unsolicited NS records to prevent injection attacks.
+- **Cache poisoning prevention**: Scrubs unrelated SOA/NS and additional records while preserving relevant negative-response SOA and delegation glue.
 - **UDP transaction-ID verification**: Prevents response spoofing by matching query IDs.
-- **Bailiwick scrubbing**: Removes out-of-zone authority records.
+- **Bailiwick scrubbing**: Uses query ancestry and authority NS owners as response-context boundaries; it does not infer an untrusted SOA owner is authoritative merely by owner name.
 - **chroot**: Optional jail for additional isolation.
 
 ---
 
 ## Post-Quantum Readiness
 
-`dosev` includes foundational support for post-quantum cryptography, primarily focused on **transport security** (TLS) to mitigate the harvest-now-decrypt-later threat.
+`dosev` applies the `[security]` `pqc_mode` setting to Python ssl TLS contexts:
 
-### Transport PQ Status
+- `auto` leaves group selection to the stack. It does not retry or fall back on handshake failure.
+- `off` calls `SSLContext.set_groups()` with a classical-only list on builds where that API is callable.
+  aioquic 1.9.3 has no public `QuicConfiguration` group control, so `off` is not enforced for DoH/3 or DoQ.
 
-| Transport | PQ Status | Notes |
-|-----------|-----------|-------|
-| **DoT** (DNS-over-TLS) | classical only | Uses Python's `ssl` module. OpenSSL 3.5+ supports hybrid X25519MLKEM768 groups, but Python's `ssl` does not expose group selection APIs. Requires `OPENSSL_CONF` environment variable workaround. |
-| **DoH 1.1/2** | classical only | Uses `aiohttp` which uses Python's `ssl`. Same limitation as DoT. |
-| **DoH/3** (HTTP/3) | classical only | Uses `aioquic` library (v1.3.0). Currently has only classical groups: X25519, X448, SECP256R1, SECP384R1, SECP521R1, GREASE. No ML-KEM support. |
-| **DoQ** (DNS-over-QUIC) | classical only | Uses `aioquic` library. Same limitation as DoH/3. |
+`hybrid verified` means an observed loopback/SSLSocket negotiated group or parsed ClientHello. `hybrid available`
+means library group availability only. DoT and loopback DoT server contexts can be verified; DoH/1.1, DoH/2 and
+DoH server remain `hybrid available` unless separately exercised. aioquic DoH/3 and DoQ remain
+`hybrid expected (not observable here)`.
 
-### Configuration
-
-The `[security]` section includes `pqc_mode`:
-- `auto` (default): Logs a startup warning if OpenSSL < 3.5 or group control unavailable
-- `off`: Disables PQ group preference
-
-**Not hot-reloadable**: TLS context cannot be reinitialized after startup.
+Changing `pqc_mode` affects newly created DoT/DoH/1.1/DoH/2 contexts. Existing HTTP/2 and H3/QUIC pool entries keep
+their old context until recycled. DoT/DoH listener contexts are created once at startup and require restart.
 
 ### Handshake Failure Monitoring
 
@@ -237,6 +232,9 @@ The modular design makes it easy to add:
 - **Unit tests**: cover all core logic with mocked network calls.
 - **Integration tests**: test against real upstreams (using `dig` or stub servers).
 - **CI**: runs on Linux, macOS, and Windows for Python 3.11–3.14.
+- **Local PQ verification**: Python 3.15.2 linked to OpenSSL 3.5.10 is run here; Python 3.14.10 linked to
+  OpenSSL 3.5.10 is available locally and does not expose the Python 3.15 ssl group APIs.
+- **Python 3.15 CI**: not added because availability of a 3.15 runner linked to OpenSSL >=3.5 was not verified.
 
 ---
 ## Future Directions

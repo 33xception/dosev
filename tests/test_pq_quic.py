@@ -20,10 +20,9 @@ class TestAioquicPqSupport:
         from dosev.cryptoinfo import check_aioquic_pq_support
         
         has_pq, reason = check_aioquic_pq_support()
-        
-        assert has_pq, f"aioquic should have PQ support: {reason}"
-        assert 'X25519MLKEM768' in reason, \
-            f"Expected X25519MLKEM768 in reason: {reason}"
+        if not has_pq:
+            pytest.skip(f"Real environment lacks aioquic ML-KEM support: {reason}")
+        assert 'X25519MLKEM768' in reason
 
     def test_aioquic_mlkem_groups_listed(self):
         """
@@ -33,9 +32,42 @@ class TestAioquicPqSupport:
         
         has_pq, reason = check_aioquic_pq_support()
         
-        assert has_pq, f"aioquic should have PQ support: {reason}"
+        if not has_pq:
+            pytest.skip(f"Real environment lacks aioquic ML-KEM support: {reason}")
         assert reason.startswith('aioquic has ML-KEM groups:'), reason
         assert 'X25519MLKEM768' in reason, reason
+
+    def test_backend_mlkem_supported_true(self, monkeypatch):
+        pytest.importorskip("aioquic")
+        pytest.importorskip("cryptography")
+        from cryptography.hazmat.backends.openssl.backend import backend
+        monkeypatch.setattr(backend, "mlkem_supported", lambda: True)
+        from dosev.cryptoinfo import check_aioquic_pq_support
+        has_pq, reason = check_aioquic_pq_support()
+        assert has_pq is True
+        assert "true" in reason
+
+    def test_backend_mlkem_supported_false(self, monkeypatch):
+        pytest.importorskip("aioquic")
+        pytest.importorskip("cryptography")
+        from cryptography.hazmat.backends.openssl.backend import backend
+        monkeypatch.setattr(backend, "mlkem_supported", lambda: False)
+        from dosev.cryptoinfo import check_aioquic_pq_support
+        has_pq, reason = check_aioquic_pq_support()
+        assert has_pq is False
+        assert "mlkem_supported() is false" in reason
+
+    def test_backend_mlkem_supported_exception(self, monkeypatch):
+        pytest.importorskip("aioquic")
+        pytest.importorskip("cryptography")
+        from cryptography.hazmat.backends.openssl.backend import backend
+        def raise_error():
+            raise RuntimeError("backend probe failed")
+        monkeypatch.setattr(backend, "mlkem_supported", raise_error)
+        from dosev.cryptoinfo import check_aioquic_pq_support
+        has_pq, reason = check_aioquic_pq_support()
+        assert has_pq is False
+        assert "raised RuntimeError" in reason
 
 
 class TestTransportPqStatus:
@@ -51,11 +83,12 @@ class TestTransportPqStatus:
         from dosev.cryptoinfo import get_transport_pq_status
         
         status = get_transport_pq_status()
-        
-        assert status['DoH/3'] == 'hybrid expected', \
-            f"DoH/3 should be hybrid expected, got: {status['DoH/3']}"
-        assert status['DoQ'] == 'hybrid expected', \
-            f"DoQ should be hybrid expected, got: {status['DoQ']}"
+        if status['DoH/3'] == 'unknown':
+            pytest.skip("Real environment lacks verified aioquic ML-KEM support")
+        assert status['DoH/3'] == 'hybrid expected (not observable here)', \
+            f"DoH/3 should be hybrid expected here, got: {status['DoH/3']}"
+        assert status['DoQ'] == 'hybrid expected (not observable here)', \
+            f"DoQ should be hybrid expected here, got: {status['DoQ']}"
 
     def test_doh3_and_doq_match(self):
         """
@@ -69,6 +102,26 @@ class TestTransportPqStatus:
         
         assert status['DoH/3'] == status['DoQ'], \
             f"DoH/3 and DoQ should have same status: {status['DoH/3']} vs {status['DoQ']}"
+
+    def test_transport_status_when_aioquic_support_true(self, monkeypatch):
+        monkeypatch.setattr(
+            "dosev.cryptoinfo.check_aioquic_pq_support",
+            lambda: (True, "verified in mock"),
+        )
+        from dosev.cryptoinfo import get_transport_pq_status
+        status = get_transport_pq_status()
+        assert status["DoH/3"] == "hybrid expected (not observable here)"
+        assert status["DoQ"] == "hybrid expected (not observable here)"
+
+    def test_transport_status_when_aioquic_support_false(self, monkeypatch):
+        monkeypatch.setattr(
+            "dosev.cryptoinfo.check_aioquic_pq_support",
+            lambda: (False, "mlkem unsupported in mock"),
+        )
+        from dosev.cryptoinfo import get_transport_pq_status
+        status = get_transport_pq_status()
+        assert status["DoH/3"] == "unknown"
+        assert status["DoQ"] == "unknown"
 
 
 class TestCryptoInfoOutput:
@@ -87,7 +140,8 @@ class TestCryptoInfoOutput:
         has_pq, reason = info['aioquic_pq_support']
         assert isinstance(has_pq, bool)
         assert isinstance(reason, str)
-        assert has_pq  # aioquic >= 1.9.0 offers X25519MLKEM768
+        if not has_pq:
+            pytest.skip(f"Real environment lacks aioquic ML-KEM support: {reason}")
 
     def test_crypto_info_includes_transport_status(self):
         """
@@ -101,22 +155,21 @@ class TestCryptoInfoOutput:
         status = info['transport_status']
         
         # Check all expected transports are present
-        expected_transports = ['DoT', 'DoH 1.1', 'DoH 2', 'DoH/3', 'DoQ']
+        expected_transports = ['DoT', 'DoH/1.1', 'DoH/2', 'DoH/3', 'DoQ']
         for transport in expected_transports:
             assert transport in status, f"Missing transport: {transport}"
 
 
 @pytest.mark.asyncio
-class TestQuicClientHello:
-    """Tests for QUIC ClientHello spanning multiple Initial packets."""
+class TestQuicConnectionPool:
+    """Tests for QUIC connection-pool behavior."""
 
     async def test_quic_pool_handles_connections(self):
         """
         Verify that the QUIC connection pool can handle connections.
         
-        This test verifies that the ClientPool used for QUIC connections
-        can properly store and retrieve connections, which is necessary
-        for handling ClientHellos that span multiple Initial packets.
+        This test verifies that the QUIC ClientPool can store and retrieve
+        connections. It does not test QUIC PQ negotiation.
         """
         from dosev.resolver import ClientPool
         

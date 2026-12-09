@@ -7,7 +7,6 @@ import struct
 import time
 import threading
 import hashlib
-import ipaddress
 import os
 import random
 import urllib.request
@@ -18,6 +17,8 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 import ipaddress
+
+from .tls import create_client_context, create_certifi_client_context, log_pqc_startup, get_negotiated_group
 
 DEFAULT_LOG_DIR = os.path.join(os.getenv('LOCALAPPDATA') or os.path.expanduser('~'), 'dosev', 'logs') if os.name == 'nt' else '/var/log/dosev'
 
@@ -112,6 +113,7 @@ _CRYPTO_EXECUTOR = ThreadPoolExecutor(max_workers=4)
 MAX_TCP_RESPONSE_SIZE = 65535
 
 MAX_NSEC3_ITERATIONS = 100  # RFC 9276 recommended limit to prevent CPU exhaustion DoS
+MLDSA44_ALGORITHM = 18
 
 class AsyncTTLCache:
     """Async-capable TTL cache with optional size limit and per-item TTL."""
@@ -686,6 +688,7 @@ class DNSResolver:
                     'requests_errors': Counter('dosev_dns_request_errors_total', 'Failed DNS upstream requests', ['proto']),
                     'request_latency_seconds': Histogram('dosev_dns_request_latency_seconds', 'Upstream request latency seconds', ['proto']),
                     'upstream_handshake_failures_total': Counter('dosev_upstream_handshake_failures_total', 'Total TLS handshake failures', ['upstream', 'reason']),
+                        'tls_negotiated_group': Counter('dosev_tls_negotiated_group_total', 'Negotiated TLS key group observations', ['transport', 'group']),
                 }
                 try:
                     # Use make_wsgi_app for a stoppable server.
@@ -772,18 +775,7 @@ class DNSResolver:
         self.pqc_mode: str = pqc_mode.lower()
         if self.pqc_mode not in ('auto', 'off'):
             self.pqc_mode = 'auto'
-        
-        # Emit startup warning if pqc_mode is auto but Python's ssl doesn't support it
-        if self.pqc_mode == 'auto':
-            import ssl as ssl_module
-            if ssl_module.OPENSSL_VERSION_INFO < (3, 5, 0, 0, 0):
-                self.logger.warning(
-                    "pqc_mode=auto requested but Python's ssl module is linked to OpenSSL %s < 3.5. "
-                    "Hybrid X25519MLKEM768 groups are NOT available. "
-                    "To use PQ groups, set OPENSSL_CONF environment variable before starting dosev. "
-                    "Example: OPENSSL_CONF=/etc/ssl/openssl-pq.cnf dosev",
-                    ssl_module.OPENSSL_VERSION
-                )
+        log_pqc_startup(self.logger, self.pqc_mode)
 
         self._health_config: Dict[str, Any] = health_config or {}
         self._health_enabled: bool = self._health_config.get('enabled', False)
@@ -888,40 +880,7 @@ class DNSResolver:
     # -------------------------------------------------------------------------
     def _scrub_unsolicited_sections(self, response_bytes: bytes, qname_str: str) -> bytes:
         """Filter out-of-bailiwick records from Authority and Additional sections."""
-        if not getattr(self, 'scrub_unsolicited_ns', True):
-            return response_bytes
-
-        try:
-            msg = dns.message.from_wire(response_bytes)
-            qname = dns.name.from_text(qname_str)
-
-            def is_in_bailiwick(name: dns.name.Name) -> bool:
-                return name.is_subdomain(qname) or name == qname
-
-            # Clean Authority section
-            msg.authority = [rrset for rrset in msg.authority if is_in_bailiwick(rrset.name)]
-            
-            # Clean Additional section (keep OPT pseudo-records)
-            msg.additional = [
-                rrset for rrset in msg.additional 
-                if rrset.rdtype == dns.rdatatype.OPT or is_in_bailiwick(rrset.name)
-            ]
-            return msg.to_wire()
-        except Exception as e:
-            self.logger.debug("Bailiwick scrubbing failed: %s", e)
-            return response_bytes
-        
-    def _has_multiple_opt_records(self, msg: dns.message.Message) -> bool:
-        """
-        RFC 6891 §6.1.1: A DNS message MUST NOT contain more than one OPT RR.
-        """
-        opt_count = 0
-        for rrset in msg.additional:
-            if rrset.rdtype == dns.rdatatype.OPT:
-                opt_count += len(rrset)  # Accurately count RData instances in RRset
-                if opt_count > 1:
-                    return True
-        return False
+        return self._scrub_authority_section(response_bytes, qname_str)
 
     def _make_rcode_response(self, original_data: bytes, rcode: int) -> bytes:
         """Construct an error response (FORMERR, REFUSED, SERVFAIL) retaining query ID."""
@@ -1281,19 +1240,51 @@ class DNSResolver:
                 value = self._negative_cache.get(key)
             else:
                 value = await self._negative_cache.get(key)
+            if isinstance(value, tuple) and len(value) == 3:
+                response, stored_at, expires_at = value
+                now = time.time()
+                if now >= expires_at:
+                    if self._cache_is_sync:
+                        if key in self._negative_cache:
+                            del self._negative_cache[key]
+                    else:
+                        await self._negative_cache.delete(key)
+                    return None
+                return self._decrement_response_ttls(response, max(0, int(now - stored_at)))
             if isinstance(value, tuple) and len(value) == 2:
                 response, stored_at = value
-                return self._decrement_response_ttls(response, max(0, int(time.time() - stored_at)))
+                now = time.time()
+                if now >= stored_at + self.negative_cache_ttl:
+                    if self._cache_is_sync:
+                        if key in self._negative_cache:
+                            del self._negative_cache[key]
+                    else:
+                        await self._negative_cache.delete(key)
+                    return None
+                return self._decrement_response_ttls(response, max(0, int(now - stored_at)))
             return value
         except Exception:
             return None
 
     async def _negative_cache_set(self, key: Tuple[str, int, str], value: bytes, ttl: Optional[int] = None) -> None:
         try:
-            effective_ttl = self.negative_cache_ttl if ttl is None else int(ttl)
+            effective_ttl = self.negative_cache_ttl if ttl is None else min(int(ttl), self.negative_cache_ttl)
             if effective_ttl <= 0:
                 return
-            cache_value = (self._set_response_ttl(value, effective_ttl), time.time())
+            try:
+                msg = dns.message.from_wire(value)
+                if not any(rrset.rdtype == dns.rdatatype.SOA for rrset in msg.authority):
+                    return
+                for section in (msg.answer, msg.authority, msg.additional):
+                    for rrset in section:
+                        if rrset.rdtype not in (dns.rdatatype.SOA, dns.rdatatype.OPT):
+                            effective_ttl = min(effective_ttl, rrset.ttl)
+                if effective_ttl <= 0:
+                    return
+            except Exception:
+                return
+            now = time.time()
+            cache_value = (self._set_response_ttl(value, effective_ttl), now, now + effective_ttl)
             if self._cache_is_sync:
                 self._negative_cache[key] = cache_value
             else:
@@ -1392,7 +1383,10 @@ class DNSResolver:
                             new_list.append(rrset)
                             continue
                         new_rr = dns.rrset.RRset(rrset.name, rrset.rdclass, rrset.rdtype)
-                        new_rr.ttl = ttl
+                        if rrset.rdtype == dns.rdatatype.SOA:
+                            new_rr.ttl = ttl
+                        else:
+                            new_rr.ttl = min(rrset.ttl, ttl)
                         for rd in rrset:
                             new_rr.add(rd)
                         new_list.append(new_rr)
@@ -1856,6 +1850,23 @@ class DNSResolver:
                         del self._dnssec_insecure_cache[zone]
 
     # ---------- DNSSEC chain validation core ----------
+    @staticmethod
+    def _dnssec_validate_rrsig(
+        rrset: Any,
+        rrsig: Any,
+        keys: Dict[Any, Any],
+    ) -> None:
+        """Dispatch RRSIG verification through dnspython's DNSSEC implementation."""
+        if rrsig.algorithm == MLDSA44_ALGORITHM:
+            try:
+                dns.dnssec.validate_rrsig(rrset, rrsig, keys)
+                return
+            except UnsupportedAlgorithm as exc:
+                raise UnsupportedAlgorithm(
+                    "ML-DSA-44 (DNSSEC algorithm 18) is not supported by dnspython"
+                ) from exc
+        dns.dnssec.validate_rrsig(rrset, rrsig, keys)
+
     async def _dnssec_lookup(self, qname: str, rdtype: int, dnssec_ok: bool = False) -> Optional[dns.message.Message]:
         data = dns.message.make_query(qname, rdtype, want_dnssec=dnssec_ok).to_wire()
         upstream_list = list(self.upstreams) if self.upstreams else []
@@ -2412,7 +2423,7 @@ class DNSResolver:
             try:
                 await loop.run_in_executor(
                     _CRYPTO_EXECUTOR,
-                    lambda: dns.dnssec.validate_rrsig(rrset, sig_rdata, {signer_name_obj: key_rrset})
+                    lambda: self._dnssec_validate_rrsig(rrset, sig_rdata, {signer_name_obj: key_rrset})
                 )
             except (dns.dnssec.ValidationFailure, UnsupportedAlgorithm) as e:
                 # RFC 4035 Section 5.3.2: unknown algorithms should be treated as insecure, not bogus
@@ -2424,7 +2435,7 @@ class DNSResolver:
                     try:
                         await loop.run_in_executor(
                             _CRYPTO_EXECUTOR,
-                            lambda: dns.dnssec.validate_rrsig(rrset, sig_rdata, self._dnssec_raw_anchors)
+                            lambda: self._dnssec_validate_rrsig(rrset, sig_rdata, self._dnssec_raw_anchors)
                         )
                     except (dns.dnssec.ValidationFailure, UnsupportedAlgorithm) as e2:
                         if isinstance(e2, UnsupportedAlgorithm):
@@ -2725,20 +2736,49 @@ class DNSResolver:
                 return response_bytes
 
             qname_obj = dns.name.from_text(qname.lower().rstrip('.'))
+            has_answer = bool(msg.answer)
+            has_soa = any(rrset.rdtype == dns.rdatatype.SOA for rrset in msg.authority)
+            has_ns = any(rrset.rdtype == dns.rdatatype.NS for rrset in msg.authority)
+            is_bare_referral = (
+                msg.rcode() == dns.rcode.NOERROR
+                and not has_answer
+                and not has_soa
+                and has_ns
+                and not bool(msg.flags & dns.flags.AA)
+            )
+            is_valid_referral_context = is_bare_referral
 
-            # ---- Scrub Authority (NS records) ----
+            # ---- Scrub Authority (SOA and NS records) ----
             filtered_authority = []
+            ns_targets = set()
             for rrset in msg.authority:
+                if rrset.rdtype == dns.rdatatype.SOA:
+                    if rrset.name == qname_obj or qname_obj.is_subdomain(rrset.name):
+                        filtered_authority.append(rrset)
+                    else:
+                        self.logger.debug("Scrubbed out-of-bailiwick SOA record: %s (qname=%s)",
+                                          rrset.name.to_text(), qname)
+                    continue
                 if rrset.rdtype != dns.rdatatype.NS:
                     filtered_authority.append(rrset)
                     continue
-                # Always keep root NS
+                # Root NS is retained only in a demonstrable bare root referral.
                 if rrset.name == dns.name.root:
-                    filtered_authority.append(rrset)
+                    if is_bare_referral and qname_obj != dns.name.root:
+                        filtered_authority.append(rrset)
+                    else:
+                        self.logger.debug("Scrubbed unjustified root NS record: %s (qname=%s)",
+                                          rrset.name.to_text(), qname)
                     continue
                 # Keep if within bailiwick – allow exact match or superdomain
-                if rrset.name == qname_obj or qname_obj.is_subdomain(rrset.name):
+                if (is_valid_referral_context
+                        and (rrset.name == qname_obj or qname_obj.is_subdomain(rrset.name))):
                     filtered_authority.append(rrset)
+                    for rr in rrset:
+                        target = getattr(rr, "target", None)
+                        if target is not None:
+                            if target == rrset.name or target.is_subdomain(rrset.name):
+                                ns_targets.add(target)
                 else:
                     self.logger.debug("Scrubbed unsolicited NS record: %s (qname=%s)",
                                     rrset.name.to_text(), qname)
@@ -2750,8 +2790,11 @@ class DNSResolver:
                 if rrset.rdtype == dns.rdatatype.OPT:
                     filtered_additional.append(rrset)
                     continue
-                # Keep if within bailiwick
-                if self._is_in_bailiwick(rrset.name, qname_obj):
+                is_glue_for_delegation = (
+                    rrset.rdtype in (dns.rdatatype.A, dns.rdatatype.AAAA)
+                    and rrset.name in ns_targets
+                )
+                if is_glue_for_delegation:
                     filtered_additional.append(rrset)
                 else:
                     self.logger.debug("Scrubbed out‑of‑bailiwick Additional record: %s (qname=%s)",
@@ -3043,7 +3086,7 @@ class DNSResolver:
 
             # 15. Cache the response (positive or negative)
             if cacheable_request and self._is_negative_response(response):
-                ttl = self._extract_soa_minimum(response)
+                ttl = self._extract_soa_minimum(response, qname)
                 safe_response = self._cache_safe_response(response)
                 if ttl is not None and safe_response is not None:
                     await self._negative_cache_set(
@@ -3266,7 +3309,7 @@ class DNSResolver:
             resp = self._strip_ipv6_records(resp)
 
         if self._is_negative_response(resp):
-            ttl = self._extract_soa_minimum(resp)
+            ttl = self._extract_soa_minimum(resp, qname)
             safe_response = self._cache_safe_response(resp) if cacheable_request else None
             async with self._cache_lock:
                 await self._wire_cache_delete(key)
@@ -3632,11 +3675,14 @@ class DNSResolver:
             self.logger.debug("Resolved %s -> %s", host, resolved)
             if self.disable_ipv6 and self._is_ipv6_address(resolved):
                 raise Exception("IPv6 disabled but resolved to IPv6")
-            ssl_ctx = ssl.create_default_context()
+            ssl_ctx = create_client_context(self.pqc_mode)
             try:
-                import certifi
-                ssl_ctx = ssl.create_default_context(cafile=certifi.where())
-                self.logger.debug("Using certifi CA bundle: %s", certifi.where())
+                ssl_ctx = create_certifi_client_context(self.pqc_mode)
+                try:
+                    import certifi
+                    self.logger.debug("Using certifi CA bundle: %s", certifi.where())
+                except ImportError:
+                    pass
             except ImportError:
                 self.logger.debug("certifi not installed, using system CA bundle")
 
@@ -3644,6 +3690,7 @@ class DNSResolver:
             try:
                 conn_future = asyncio.open_connection(resolved, int(port), ssl=ssl_ctx, server_hostname=hostname)
                 reader, writer = await asyncio.wait_for(conn_future, timeout=self.tcp_timeout)
+                self._record_tls_group(writer, "DoT")
                 self.logger.debug("TLS connection established to %s:%s", host, port)
             except Exception as e:
                 # Classify and log TLS handshake errors
@@ -3800,8 +3847,9 @@ class DNSResolver:
 
     async def _forward_https1(self, data: bytes, hostname: str, port: int, host: str, path: str, ip_override: Optional[str]) -> bytes:
         resolved = await self._resolve_upstream_ip(host, ip_override)
-        ssl_ctx = ssl.create_default_context()
+        ssl_ctx = create_client_context(self.pqc_mode)
         reader, writer = await asyncio.open_connection(resolved, port, ssl=ssl_ctx, server_hostname=hostname)
+        self._record_tls_group(writer, "DoH/1.1")
 
         try:
             ssl_obj = writer.get_extra_info('ssl_object')
@@ -3896,7 +3944,7 @@ class DNSResolver:
         resolved = await self._resolve_upstream_ip(host, ip_override)
 
         if client is None:
-            transport = httpx.AsyncHTTPTransport(http2=True, verify=ssl.create_default_context())
+            transport = httpx.AsyncHTTPTransport(http2=True, verify=create_client_context(self.pqc_mode))
             client = httpx.AsyncClient(http2=True, transport=transport)
 
         url = f"https://{resolved}:{port}{path}"
@@ -4288,15 +4336,25 @@ class DNSResolver:
         except Exception:
             return 0
 
-    def _extract_soa_minimum(self, response: bytes) -> Optional[int]:
+    def _extract_soa_minimum(self, response: bytes, qname: Optional[str] = None) -> Optional[int]:
         try:
             msg = dns.message.from_wire(response)
             ttl = None
+            qname_obj = dns.name.from_text(qname.lower().rstrip('.')) if qname else None
+            candidates = []
             for rrset in msg.authority:
                 if rrset.rdtype == dns.rdatatype.SOA:
+                    if qname_obj is not None:
+                        if rrset.name != qname_obj and not qname_obj.is_subdomain(rrset.name):
+                            continue
                     for rr in rrset:
                         candidate = min(rrset.ttl, rr.minimum)
-                        ttl = candidate if ttl is None else min(ttl, candidate)
+                        candidates.append((rrset.name, candidate))
+            if qname_obj is not None and candidates:
+                closest_name = max((name for name, _ in candidates), key=lambda name: len(name.labels))
+                ttl = min(candidate for name, candidate in candidates if name == closest_name)
+            elif candidates:
+                ttl = min(candidate for _, candidate in candidates)
             return ttl
         except Exception:
             pass
@@ -4411,6 +4469,25 @@ class DNSResolver:
     def log_dns_event(self, status: str, qname: Optional[str], client: Optional[str] = None, details: Optional[str] = None) -> None:
         self._log_event(status, qname, client, details)
 
+    def _record_tls_group(self, writer: Any, transport: str) -> None:
+        ssl_obj = writer.get_extra_info("ssl_object")
+        group = get_negotiated_group(ssl_obj) if ssl_obj is not None else None
+        if group:
+            normalized = group.lower()
+            if normalized in ("x25519mlkem768", "secp256r1mlkem768", "secp384r1mlkem1024"):
+                label = "hybrid"
+            elif normalized in ("x25519", "x448", "secp256r1", "secp384r1", "secp521r1"):
+                label = "classical"
+            else:
+                label = "other"
+            self.logger.debug("%s negotiated TLS group: %s", transport, group)
+            if self.metrics_enabled and hasattr(self, "_metrics"):
+                self._metrics["tls_negotiated_group"].labels(
+                    transport=transport, group=label
+                ).inc()
+        else:
+            self.logger.debug("%s negotiated TLS group: unobservable", transport)
+
     def _classify_tls_error(self, exc: Exception, upstream: Dict[str, Any]) -> Tuple[str, bool]:
         """
         Classify a TLS/connection error and return (reason, is_handshake_failure).
@@ -4499,10 +4576,8 @@ class DNSResolver:
         if reason in ('reset', 'handshake'):
             self.logger.warning(
                 "TLS handshake failure for upstream %s (reason: %s). "
-                "If using OpenSSL < 3.5 or with PQ groups enabled, this may be due to "
-                "a ClientHello that exceeds middlebox limits. "
-                "Workaround: Set OPENSSL_CONF environment variable before starting the process. "
-                "Example: OPENSSL_CONF=/etc/ssl/openssl-pq.cnf dosev",
+                "The 1216-byte X25519MLKEM768 key share may enlarge the ClientHello "
+                "and trigger middlebox or record-size incompatibilities.",
                 upstream_name, reason
             )
         else:

@@ -178,7 +178,7 @@ class TestWarnHandshakeFailure:
             assert len(warning_messages) >= 1
             message = warning_messages[-1]
             
-            assert 'OPENSSL_CONF' in message
+            assert '1216-byte' in message
             assert 'ClientHello' in message
         finally:
             self.resolver.logger.warning = original_warning
@@ -200,7 +200,7 @@ class TestWarnHandshakeFailure:
             assert len(warning_messages) >= 1
             message = warning_messages[-1]
             
-            assert 'OPENSSL_CONF' in message
+            assert '1216-byte' in message
         finally:
             self.resolver.logger.warning = original_warning
 

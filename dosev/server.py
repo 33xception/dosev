@@ -22,6 +22,7 @@ MAX_HTTP3_DNS_BODY = 65535
 
 from .resolver import DNSResolver, RateLimiter, MAX_UDP_PAYLOAD
 from .utils import fetch_blocklists
+from .tls import create_server_context
 
 import dns.message
 import dns.name
@@ -333,16 +334,8 @@ def _drop_dns_privileges(user: str, group: Optional[str] = None,
         raise
 
 
-def _create_ssl_context(cert_file: str, key_file: str) -> ssl.SSLContext:
-    if not cert_file or not key_file:
-        raise ValueError('TLS listener requires both cert_file and key_file')
-    ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-    ssl_ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
-    try:
-        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    except AttributeError:
-        pass
-    return ssl_ctx
+def _create_ssl_context(cert_file: str, key_file: str, pqc_mode: str = "auto") -> ssl.SSLContext:
+    return create_server_context(cert_file, key_file, pqc_mode)
 
 
 def _get_client_address(writer: asyncio.StreamWriter) -> str:
@@ -823,7 +816,7 @@ async def run_server(listen_ip: str, listen_port: int,
     http3_task = None
 
     if dns_enable_dot:
-        dot_ssl = _create_ssl_context(dns_dot_cert_file, dns_dot_key_file)
+        dot_ssl = _create_ssl_context(dns_dot_cert_file, dns_dot_key_file, pqc_mode)
         dot_server = await asyncio.start_server(
             lambda r, w: _tcp_handler(r, w, holder),
             listen_ip, dns_dot_port, ssl=dot_ssl
@@ -831,7 +824,7 @@ async def run_server(listen_ip: str, listen_port: int,
         logging.info(f"DNS-over-TLS listener running on {listen_ip}:{dns_dot_port}")
 
     if dns_enable_doh:
-        doh_ssl = _create_ssl_context(dns_doh_cert_file, dns_doh_key_file)
+        doh_ssl = _create_ssl_context(dns_doh_cert_file, dns_doh_key_file, pqc_mode)
         doh_runner = await _start_doh_server(holder, listen_ip, dns_doh_port, dns_doh_path, doh_ssl)
         logging.info(f"DNS-over-HTTPS (HTTP/1.1 & HTTP/2) listener running on {listen_ip}:{dns_doh_port}{dns_doh_path}")
 
